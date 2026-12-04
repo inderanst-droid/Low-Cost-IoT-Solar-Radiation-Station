@@ -1,0 +1,653 @@
+# ==============================================================================
+# Low-Cost IoT Solar Radiation Station
+# PLATFORM: Python 3.10+
+# ==============================================================================
+
+# 1. INSTALASI & IMPORT LIBRARY
+!pip install -q openpyxl scikit-learn tensorflow pandas numpy matplotlib seaborn
+
+import os
+import time
+import datetime
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# Mematikan warning TensorFlow termasuk retracing
+import logging
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+import tensorflow as tf
+tf.get_logger().setLevel(logging.ERROR)
+
+from sklearn.model_selection import train_test_split, KFold, GridSearchCV, RandomizedSearchCV
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Input, Conv1D, MaxPooling1D, LSTM, Dropout, Dense
+from tensorflow.keras.optimizers import Adam, RMSprop, SGD
+from tensorflow.keras.callbacks import EarlyStopping
+
+warnings.filterwarnings("ignore")
+
+# Set Global Random Seed 
+SEED = 42
+np.random.seed(SEED)
+tf.random.set_seed(SEED)
+
+# Konfigurasi Global Gaya Grafik Standar 
+plt.rcParams.update({
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Arial", "DejaVu Sans"],
+    "font.size": 10,
+    "axes.titlesize": 11,
+    "axes.titleweight": "bold",
+    "axes.labelsize": 10,
+    "xtick.labelsize": 9,
+    "ytick.labelsize": 9,
+    "legend.fontsize": 9,
+    "figure.dpi": 150,
+    "savefig.dpi": 300,
+    "axes.linewidth": 1.0
+})
+
+# ==============================================================================
+# 2. PEMUATAN DATA & PRA-PEMROSESAN (DATA LOADING & PREPROCESSING)
+# ==============================================================================
+FILE_NAME = "Data_Koreksi_Sudut_Zenit_241126.xlsx"
+
+if not os.path.exists(FILE_NAME):
+    try:
+        from google.colab import files
+        print(f"Silakan unggah file '{FILE_NAME}' (atau 'Raw_Data_241126.xlsx'):")
+        uploaded = files.upload()
+        FILE_NAME = list(uploaded.keys())[0]
+    except ImportError:
+        raise FileNotFoundError(f"File '{FILE_NAME}' tidak ditemukan di direktori kerja.")
+
+xls = pd.ExcelFile(FILE_NAME)
+sheet_to_read = "Data_Koreksi_Zenit" if "Data_Koreksi_Zenit" in xls.sheet_names else xls.sheet_names[0]
+df = pd.read_excel(FILE_NAME, sheet_name=sheet_to_read)
+print(f"[INFO] Berhasil memuat '{FILE_NAME}' (Sheet: '{sheet_to_read}') -> {df.shape[0]} baris, {df.shape[1]} kolom.")
+
+# Hapus baris di mana kolom target utama 'Pyranometer' bernilai NaN
+df = df.dropna(subset=["Pyranometer"]).reset_index(drop=True)
+print(f"[INFO] Data setelah pembersihan baris NaN pada target 'Pyranometer': {df.shape[0]} baris.")
+
+# Fungsi pembersih angka pada SHT31 Temperature & Humidity yang terkonversi otomatis menjadi tanggal oleh Excel
+def clean_excel_numeric(val):
+    if pd.isna(val):
+        return np.nan
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, (datetime.datetime, pd.Timestamp)):
+        if val.year == 1900:
+            return float((val - datetime.datetime(1899, 12, 30)).days)
+        return float(f"{val.day}.{val.month:02d}")
+    try:
+        return float(str(val).replace(",", "."))
+    except ValueError:
+        return np.nan
+
+df["SHT31 Temperature"] = df["SHT31 Temperature"].apply(clean_excel_numeric)
+df["SHT31 Humidity"] = df["SHT31 Humidity"].apply(clean_excel_numeric)
+df["Timestamp"] = pd.to_datetime(df["Timestamp"])
+
+# Hitung Sudut Zenit & Koreksi Kosinus Sensor jika formula Excel belum ter-cache
+if "Sudut Zenit ̸z (deg)" not in df.columns or df["Sudut Zenit ̸z (deg)"].isna().all():
+    print("[INFO] Menghitung Sudut Zenit astronomis & koreksi kosinus sensor secara langsung...")
+    lat = df["GPS Latitude"] / 1e6
+    lon = df["GPS Longitude"] / 1e6
+    N = df["Timestamp"].dt.dayofyear
+    t_local = df["Timestamp"].dt.hour + df["Timestamp"].dt.minute / 60.0 + df["Timestamp"].dt.second / 3600.0
+    B = (360.0 / 365.0) * (N - 81)
+    EoT = 9.87 * np.sin(np.radians(2 * B)) - 7.53 * np.cos(np.radians(B)) - 1.5 * np.sin(np.radians(B))
+    TC = 4.0 * (lon - 105.0) + EoT  # WIB = UTC+7 (LSTM = 105 BT)
+    t_solar = t_local + TC / 60.0
+    h = 15.0 * (t_solar - 12.0)
+    delta = 23.45 * np.sin(np.radians((360.0 / 365.0) * (N + 284)))
+    cos_tz = np.clip(
+        np.sin(np.radians(lat)) * np.sin(np.radians(delta)) +
+        np.cos(np.radians(lat)) * np.cos(np.radians(delta)) * np.cos(np.radians(h)),
+        -1.0, 1.0
+    )
+    df["Sudut Zenit ̸z (deg)"] = np.degrees(np.arccos(cos_tz))
+    df["cos(̸z)"] = cos_tz
+    df["BH1750 Koreksi (Lux)"] = df["BH1750 Lux"] * cos_tz
+    df["ML8511 Koreksi"] = df["ML8511"] * cos_tz
+    df["BPW34 Koreksi"] = df["BPW34"] * cos_tz
+
+# Feature Engineering: Indeks Lingkungan (T x RH) & One-Hot Encoding Kondisi Awan
+df["T_x_RH"] = df["SHT31 Temperature"] * df["SHT31 Humidity"]
+kondisi_dummies = pd.get_dummies(df["Kondisi"], prefix="Kondisi", dtype=float)
+df = pd.concat([df, kondisi_dummies], axis=1)
+
+spectral_cols = [
+    "Biru 400 nm", "Biru 410nm", "Biru 420 nm", "Biru 430 nm",
+    "Ungu 500 nm", "Ungu 520 nm", "Ungu 540 nm", "Ungu 560 nm",
+    "Hijau 600 nm", "Hijau 620 nm", "Hijau 640 nm",
+    "Kuning 700 nm", "Kuning 720 nm", "Kuning 740 nm",
+    "Oren 800 nm", "Oren 850 nm", "Merah 900 nm", "Merah 950 nm"
+]
+
+candidate_features = [
+    "BH1750 Koreksi (Lux)", "ML8511 Koreksi", "BPW34 Koreksi",
+    "SHT31 Temperature", "SHT31 Humidity", "T_x_RH", "Sudut Zenit ̸z (deg)"
+] + spectral_cols + list(kondisi_dummies.columns)
+
+# Imputasi missing values menggunakan rata-rata kolom
+X_all = df[candidate_features].fillna(df[candidate_features].mean())
+y_all = df["Pyranometer"].values
+
+# ==============================================================================
+# 3. PEMBAGIAN DATASET: 80% KALIBRASI, 10% VALIDASI, 10% UJI INDEPENDEN
+# ==============================================================================
+X_cal, X_temp, y_cal, y_temp, idx_cal, idx_temp = train_test_split(
+    X_all, y_all, df.index, test_size=0.20, random_state=SEED, stratify=df["Kondisi"]
+)
+X_val, X_test, y_val, y_test, idx_val, idx_test = train_test_split(
+    X_temp, y_temp, idx_temp, test_size=0.50, random_state=SEED, stratify=df.loc[idx_temp, "Kondisi"]
+)
+
+print(f"\n[INFO] Pembagian Dataset:")
+print(f"  - Data Kalibrasi (Training 80%) : {len(X_cal)} sampel")
+print(f"  - Data Validasi (10%)           : {len(X_val)} sampel")
+print(f"  - Data Uji Independen (10%)     : {len(X_test)} sampel")
+
+# ==============================================================================
+# 4. SELEKSI FITUR DENGAN PERMUTATION FEATURE IMPORTANCE (>= 0.01)
+# ==============================================================================
+rf_selector = RandomForestRegressor(n_estimators=100, random_state=SEED, n_jobs=-1)
+rf_selector.fit(X_cal, y_cal)
+
+perm_res = permutation_importance(
+    rf_selector, X_val, y_val, scoring="r2", n_repeats=15, random_state=SEED, n_jobs=-1
+)
+
+importance_df = pd.DataFrame({
+    "Feature": candidate_features,
+    "Importance": perm_res.importances_mean,
+    "Std": perm_res.importances_std
+}).sort_values(by="Importance", ascending=False).reset_index(drop=True)
+
+THRESHOLD = 0.01
+selected_features = importance_df[importance_df["Importance" ] >= THRESHOLD]["Feature"].tolist()
+print(f"\n[INFO] Fitur Terpilih (Importance >= {THRESHOLD}): {len(selected_features)} fitur")
+print(importance_df[importance_df["Importance"] >= THRESHOLD].to_string(index=False))
+
+# Subset fitur terpilih
+X_cal_sel = X_cal[selected_features].copy()
+X_val_sel = X_val[selected_features].copy()
+X_test_sel = X_test[selected_features].copy()
+
+# Standardisasi fitur khusus untuk CNN-LSTM (di-fit HANYA pada data kalibrasi)
+scaler = StandardScaler()
+X_cal_scaled = scaler.fit_transform(X_cal_sel)
+X_val_scaled = scaler.transform(X_val_sel)
+X_test_scaled = scaler.transform(X_test_sel)
+
+# Reshape 3D untuk Conv1D-LSTM: (samples, time_steps=1, features)
+X_cal_3d = X_cal_scaled.reshape((X_cal_scaled.shape[0], 1, X_cal_scaled.shape[1]))
+X_val_3d = X_val_scaled.reshape((X_val_scaled.shape[0], 1, X_val_scaled.shape[1]))
+X_test_3d = X_test_scaled.reshape((X_test_scaled.shape[0], 1, X_test_scaled.shape[1]))
+
+# ==============================================================================
+# 5. FUNGSI METRIK EVALUASI 
+# ==============================================================================
+def compute_metrics(y_true, y_pred):
+    r2 = r2_score(y_true, y_pred)
+    rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+    rrmse = (rmse / np.mean(y_true)) * 100.0
+    mae = mean_absolute_error(y_true, y_pred)
+    bias = np.mean(y_true - y_pred)
+    return {
+        "R2": round(r2, 4),
+        "RMSE (W/m2)": round(rmse, 3),
+        "rRMSE (%)": round(rrmse, 3),
+        "MAE (W/m2)": round(mae, 3),
+        "Bias (W/m2)": round(bias, 3)
+    }
+
+cv_5fold = KFold(n_splits=5, shuffle=True, random_state=SEED)
+
+# ==============================================================================
+# 6. PEMODELAN & TUNING RANDOM FOREST 
+# ==============================================================================
+print("\n" + "="*70)
+print("TAHAP 1: PELATIHAN & GRID SEARCH RANDOM FOREST (TABLE 1)")
+print("="*70)
+
+# Baseline RF
+rf_baseline = RandomForestRegressor(random_state=SEED, n_jobs=-1)
+rf_baseline.fit(X_cal_sel, y_cal)
+
+# Grid Search RF sesuai Table 1
+param_grid_rf = {
+    "n_estimators": [100, 150, 200],
+    "max_depth": [10, 15, None],
+    "min_samples_split": [2, 5],
+    "max_features": ["sqrt", "log2", None]
+}
+
+t0_rf = time.time()
+grid_rf = GridSearchCV(
+    estimator=RandomForestRegressor(random_state=SEED, n_jobs=-1),
+    param_grid=param_grid_rf,
+    cv=cv_5fold,
+    scoring="r2",
+    n_jobs=-1,
+    verbose=0
+)
+grid_rf.fit(X_cal_sel, y_cal)
+rf_train_time = time.time() - t0_rf
+best_rf = grid_rf.best_estimator_
+
+print(f"[RF] Best Hyperparameters : {grid_rf.best_params_}")
+print(f"[RF] Best 5-Fold CV R2    : {grid_rf.best_score_:.4f} (Waktu Tuning: {rf_train_time:.2f} detik)")
+
+# ==============================================================================
+# 7. PEMODELAN & TUNING CNN-LSTM 
+# ==============================================================================
+print("\n" + "="*70)
+print("TAHAP 2: PELATIHAN & HYPERPARAMETER TUNING CNN-LSTM (TABLE 1)")
+print("="*70)
+
+def build_cnnlstm_model(n_features, filters=32, kernel_size=1, pool_size=1,
+                        lstm_units=32, activation="tanh", learning_rate=0.005,
+                        dropout=0.1, optimizer_name="Adam"):
+    tf.keras.backend.clear_session()
+    model = Sequential([
+        Input(shape=(1, n_features)),
+        Conv1D(filters=filters, kernel_size=kernel_size, activation="relu", padding="same"),
+        MaxPooling1D(pool_size=pool_size, padding="same"),
+        Dropout(dropout),
+        LSTM(units=lstm_units, activation=activation),
+        Dropout(dropout),
+        Dense(1, activation="linear")
+    ])
+    opt_map = {
+        "Adam": Adam(learning_rate=learning_rate),
+        "RMSprop": RMSprop(learning_rate=learning_rate),
+        "SGD": SGD(learning_rate=learning_rate)
+    }
+    model.compile(optimizer=opt_map[optimizer_name], loss="mse", metrics=["mae"])
+    return model
+
+# Baseline CNN-LSTM (default parameters)
+n_feat = len(selected_features)
+cnn_baseline = build_cnnlstm_model(n_feat)
+cnn_baseline.fit(X_cal_3d, y_cal, validation_data=(X_val_3d, y_val),
+                 epochs=100, batch_size=32, verbose=0)
+
+# Ruang Pencarian Hyperparameter CNN-LSTM 
+param_space_cnnlstm = {
+    "filters": [16, 32, 64],
+    "kernel_size": [1, 3, 5],
+    "pool_size": [1, 2],
+    "lstm_units": [16, 32, 64, 128],
+    "activation": ["tanh", "relu"],
+    "learning_rate": [0.01, 0.005, 0.001],
+    "dropout": [0.1, 0.2, 0.3],
+    "optimizer": ["Adam", "RMSprop", "SGD"],
+    "batch_size": [16, 32, 64],
+    "epochs": [80, 100, 120]
+}
+
+# Catatan: Gunakan N_SEARCH_ITER = 25 untuk eksekusi cepat
+N_SEARCH_ITER = 25
+rng = np.random.default_rng(SEED)
+
+candidate_configs = [{
+    "filters": 32, "kernel_size": 1, "pool_size": 1, "lstm_units": 32,
+    "activation": "tanh", "learning_rate": 0.005, "dropout": 0.1,
+    "optimizer": "Adam", "batch_size": 32, "epochs": 120
+}]
+
+while len(candidate_configs) < N_SEARCH_ITER:
+    cfg = {k: rng.choice(v).item() if hasattr(rng.choice(v), "item") else rng.choice(v)
+           for k, v in param_space_cnnlstm.items()}
+    if cfg not in candidate_configs:
+        candidate_configs.append(cfg)
+
+t0_cnn = time.time()
+best_cv_r2 = -np.inf
+best_cnn_params = None
+
+for i, cfg in enumerate(candidate_configs, start=1):
+    fold_r2s = []
+    for tr_idx, va_idx in cv_5fold.split(X_cal_3d):
+        tf.keras.backend.clear_session()
+        m = build_cnnlstm_model(
+            n_feat,
+            filters=cfg["filters"], kernel_size=cfg["kernel_size"],
+            pool_size=cfg["pool_size"], lstm_units=cfg["lstm_units"],
+            activation=cfg["activation"], learning_rate=cfg["learning_rate"],
+            dropout=cfg["dropout"], optimizer_name=cfg["optimizer"]
+        )
+        es = EarlyStopping(monitor="val_loss", patience=15, restore_best_weights=True)
+        m.fit(
+            X_cal_3d[tr_idx], y_cal[tr_idx],
+            validation_data=(X_cal_3d[va_idx], y_cal[va_idx]),
+            epochs=cfg["epochs"], batch_size=cfg["batch_size"],
+            callbacks=[es], verbose=0
+        )
+        preds_va = m.predict(X_cal_3d[va_idx], verbose=0).ravel()
+
+        if np.any(np.isnan(preds_va)):
+            fold_r2s.append(-9999.0)
+        else:
+            fold_r2s.append(r2_score(y_cal[va_idx], preds_va))
+
+    mean_r2 = np.mean(fold_r2s)
+    if mean_r2 > best_cv_r2:
+        best_cv_r2 = mean_r2
+        best_cnn_params = cfg
+    if i % 5 == 0 or i == len(candidate_configs):
+        print(f"  Progress Tuning CNN-LSTM: {i}/{len(candidate_configs)} kandidat | Best 5-Fold CV R2 = {best_cv_r2:.4f}")
+
+# Latih ulang model terbaik
+tf.keras.backend.clear_session()
+best_cnnlstm = build_cnnlstm_model(
+    n_feat,
+    filters=best_cnn_params["filters"], kernel_size=best_cnn_params["kernel_size"],
+    pool_size=best_cnn_params["pool_size"], lstm_units=best_cnn_params["lstm_units"],
+    activation=best_cnn_params["activation"], learning_rate=best_cnn_params["learning_rate"],
+    dropout=best_cnn_params["dropout"], optimizer_name=best_cnn_params["optimizer"]
+)
+history_cnn = best_cnnlstm.fit(
+    X_cal_3d,
+    y_cal,
+    validation_data=(X_val_3d, y_val),
+    epochs=best_cnn_params["epochs"],
+    batch_size=best_cnn_params["batch_size"],
+    verbose=0
+)
+cnn_train_time = time.time() - t0_cnn
+
+print(f"\n[CNN-LSTM] Best Hyperparameters : {best_cnn_params}")
+print(f"[CNN-LSTM] Best 5-Fold CV R2    : {best_cv_r2:.4f} (Waktu Tuning: {cnn_train_time:.2f} detik)")
+
+# ==============================================================================
+# 8. EVALUASI KOMPREHENSIF (KALIBRASI, VALIDASI, UJI INDEPENDEN & KONDISI AWAN)
+# ==============================================================================
+t_inf_rf0 = time.time()
+pred_rf_test = best_rf.predict(X_test_sel)
+inf_time_rf_ms = ((time.time() - t_inf_rf0) / len(X_test_sel)) * 1000
+
+t_inf_cnn0 = time.time()
+pred_cnn_test = best_cnnlstm.predict(X_test_3d, verbose=0).ravel()
+inf_time_cnn_ms = ((time.time() - t_inf_cnn0) / len(X_test_3d)) * 1000
+
+eval_rows = []
+models_eval = [
+    ("Random Forest (Baseline)", rf_baseline, X_cal_sel, X_val_sel, X_test_sel, False),
+    ("Random Forest (Tuned)", best_rf, X_cal_sel, X_val_sel, X_test_sel, False),
+    ("CNN-LSTM (Baseline)", cnn_baseline, X_cal_3d, X_val_3d, X_test_3d, True),
+    ("CNN-LSTM (Tuned)", best_cnnlstm, X_cal_3d, X_val_3d, X_test_3d, True),
+]
+
+for m_name, model_obj, xc, xv, xt, is_dl in models_eval:
+    for split_name, x_sub, y_sub in [
+        ("Calibration (80%)", xc, y_cal),
+        ("Validation (10%)", xv, y_val),
+        ("Independent Test (10%)", xt, y_test)
+    ]:
+        y_hat = model_obj.predict(x_sub, verbose=0).ravel() if is_dl else model_obj.predict(x_sub)
+        metrics = compute_metrics(y_sub, y_hat)
+        eval_rows.append({"Model": m_name, "Dataset": split_name, **metrics})
+
+df_eval_summary = pd.DataFrame(eval_rows)
+
+print("\n" + "="*85)
+print("TABEL A. EVALUASI KINERJA MODEL (KALIBRASI, VALIDASI, DAN UJI INDEPENDEN)")
+print("="*85)
+print(df_eval_summary.to_string(index=False))
+print(f"\nKecepatan Inferensi per Sampel -> RF: {inf_time_rf_ms:.4f} ms | CNN-LSTM: {inf_time_cnn_ms:.4f} ms")
+
+# Evaluasi Terstratifikasi Berdasarkan Kondisi Awan
+test_df = df.loc[idx_test].copy()
+test_df["Actual_Pyranometer"] = y_test
+test_df["Pred_RF"] = pred_rf_test
+test_df["Pred_CNNLSTM"] = pred_cnn_test
+test_df["Res_RF"] = test_df["Actual_Pyranometer"] - test_df["Pred_RF"]
+test_df["Res_CNNLSTM"] = test_df["Actual_Pyranometer"] - test_df["Pred_CNNLSTM"]
+
+cloud_rows = []
+for cond in ["Cerah", "Cerah Berawan", "Berawan"]:
+    sub = test_df[test_df["Kondisi"] == cond]
+    if len(sub) > 1:
+        m_rf = compute_metrics(sub["Actual_Pyranometer"].values, sub["Pred_RF"].values)
+        m_cnn = compute_metrics(sub["Actual_Pyranometer"].values, sub["Pred_CNNLSTM"].values)
+        cloud_rows.append({
+            "Sky Condition": cond, "n": len(sub),
+            "RF_R2": m_rf["R2"], "CNNLSTM_R2": m_cnn["R2"],
+            "RF_RMSE": m_rf["RMSE (W/m2)"], "CNNLSTM_RMSE": m_cnn["RMSE (W/m2)"],
+            "RF_rRMSE(%)": m_rf["rRMSE (%)"], "CNNLSTM_rRMSE(%)": m_cnn["rRMSE (%)"],
+            "RF_MAE": m_rf["MAE (W/m2)"], "CNNLSTM_MAE": m_cnn["MAE (W/m2)"],
+            "RF_Bias": m_rf["Bias (W/m2)"], "CNNLSTM_Bias": m_cnn["Bias (W/m2)"]
+        })
+
+df_cloud_summary = pd.DataFrame(cloud_rows)
+print("\n" + "="*85)
+print("TABEL B. EVALUASI KINERJA BERDASARKAN KONDISI AWAN (INDEPENDENT TEST SET)")
+print("="*85)
+print(df_cloud_summary.to_string(index=False))
+
+# ==============================================================================
+# 9. VISUALISASI 
+# ==============================================================================
+
+# --- Permutation Feature Importance ---
+fig, ax = plt.subplots(figsize=(8.5, 5.2))
+
+# Mapping nama fitur 
+english_feature_mapping = {
+    "Kondisi_Cerah": "Clear Sky Condition",
+    "BH1750 Koreksi (Lux)": "Cosine-Corrected BH1750 (Lux)",
+    "Merah 900 nm": "Spectral: Red 900 nm",
+    "SHT31 Temperature": "Ambient Temperature (°C)",
+    "Kuning 700 nm": "Spectral: Yellow 700 nm",
+    "Sudut Zenit ̸z (deg)": "Solar Zenith Angle ̸z (°)",
+    "T_x_RH": "Thermal Index (T × RH)",
+    "Merah 950 nm": "Spectral: Red 950 nm",
+    "SHT31 Humidity": "Ambient Relative Humidity (%)",
+    "Oren 850 nm": "Spectral: Orange 850 nm",
+    "Hijau 620 nm": "Spectral: Green 620 nm",
+    "Kuning 740 nm": "Spectral: Yellow 740 nm"
+}
+
+top_imp = importance_df.head(12).copy()
+top_imp["Feature_EN"] = top_imp["Feature"].map(english_feature_mapping).fillna(top_imp["Feature"])
+top_imp = top_imp.iloc[::-1]  # Balik urutan untuk grafik horizontal bar
+
+# Menggunakan warna hijau emerald yang cerah & mencolok (gradasi terang)
+brighter_colors = [
+    "#40916C" if val >= THRESHOLD else "#CBD5E1"
+    for val in top_imp["Importance"]
+]
+
+bars = ax.barh(top_imp["Feature_EN"], top_imp["Importance"], xerr=top_imp["Std"],
+               color=brighter_colors, edgecolor="#1F2933", capsize=3.5, height=0.65, error_kw=dict(ecolor='#2D3748', lw=1.1))
+
+ax.axvline(THRESHOLD, color="#E63946", linestyle="--", linewidth=1.5,
+           label=f"Selection Threshold (≥ {THRESHOLD})")
+
+# Menempatkan label nilai di atas error bar (std) 
+for bar in bars:
+    w = bar.get_width()
+    # Hitung ujung terluar dari simpangan baku (w + std)
+    feat_name_en = top_imp.iloc[bars.index(bar)]["Feature_EN"]
+    std_val = top_imp.iloc[bars.index(bar)]["Std"]
+    text_x_pos = w + std_val + 0.015
+
+    # Menempatkan teks angka dengan offset yang aman
+    ax.text(text_x_pos, bar.get_y() + bar.get_height()/2, f"{w:.4f}",
+            va="center", ha="left", fontsize=8.5, fontweight="bold",
+            color="#1E293B")
+
+ax.set_xlabel("Mean Decrease in $R^2$ (Permutation Feature Importance)", labelpad=8)
+ax.set_ylabel("Selected Predictive Features", labelpad=8)
+ax.set_title("Permutation Feature Importance on Validation Subset", pad=12)
+ax.set_xlim(0, top_imp["Importance"].max() * 1.25)
+ax.grid(axis="x", linestyle=":", alpha=0.5)
+ax.legend(loc="lower right", frameon=True, facecolor="#F8FAFC")
+plt.tight_layout()
+plt.savefig("Fig1_Permutation_Importance.png", dpi=300)
+plt.show()
+
+# --- Parity Scatter Plots ---
+fig, axes = plt.subplots(1, 2, figsize=(11.5, 5.2), sharey=True)
+max_val = max(y_test.max(), pred_rf_test.max(), pred_cnn_test.max()) * 1.05
+
+configs_scatter = [
+    (axes[0], pred_rf_test, "(a) Random Forest (Tuned)", "#1B4332", "o"),
+    (axes[1], pred_cnn_test, "(b) Hybrid CNN-LSTM (Tuned)", "#1D4E89", "s")
+]
+
+for ax, y_p, title_str, col, marker in configs_scatter:
+    m_stat = compute_metrics(y_test, y_p)
+    ax.scatter(y_test, y_p, alpha=0.72, c=col, marker=marker, s=36, edgecolors="white", linewidth=0.5, label="Test Samples")
+    ax.plot([0, max_val], [0, max_val], "k--", linewidth=1.3, label="1:1 Ideal Line")
+
+    slope, intercept = np.polyfit(y_test, y_p, 1)
+    x_line = np.linspace(0, max_val, 100)
+    ax.plot(x_line, slope * x_line + intercept, color="#D62828", linewidth=1.4,
+            label=f"Fit: y = {slope:.2f}x + {intercept:.1f}")
+
+    stats_text = (
+        f"$R^2$ = {m_stat['R2']:.4f}\n"
+        f"RMSE = {m_stat['RMSE (W/m2)']:.2f} W/m²\n"
+        f"rRMSE = {m_stat['rRMSE (%)']:.2f}%\n"
+        f"MAE = {m_stat['MAE (W/m2)']:.2f} W/m²\n"
+        f"Bias = {m_stat['Bias (W/m2)']:+.2f} W/m²"
+    )
+    ax.text(0.05, 0.94, stats_text, transform=ax.transAxes, fontsize=9,
+            verticalalignment="top", bbox=dict(boxstyle="round,pad=0.4", facecolor="#F8FAFC", edgecolor="#CBD5E1"))
+    ax.set_title(title_str)
+    ax.set_xlabel("Observed Pyranometer Irradiance (W/m²)")
+    ax.set_xlim(0, max_val)
+    ax.set_ylim(0, max_val)
+    ax.grid(True, linestyle=":", alpha=0.6)
+    ax.legend(loc="lower right", frameon=True)
+
+axes[0].set_ylabel("Predicted Solar Irradiance (W/m²)")
+plt.tight_layout()
+plt.savefig("Fig2_Parity_Scatter_Plots.png", dpi=300)
+plt.show()
+
+# --- Time-Series Tracking Comparison ---
+test_sorted = test_df.sort_values("Timestamp").reset_index(drop=True)
+fig, ax = plt.subplots(figsize=(11, 4.3))
+ax.plot(test_sorted.index, test_sorted["Actual_Pyranometer"], color="#111827",
+        linewidth=1.8, marker="o", markersize=3.5, label="Reference Pyranometer")
+ax.plot(test_sorted.index, test_sorted["Pred_RF"], color="#1B4332",
+        linestyle="--", linewidth=1.5, marker="^", markersize=3.5, label="Random Forest (Tuned)")
+ax.plot(test_sorted.index, test_sorted["Pred_CNNLSTM"], color="#D97706",
+        linestyle="-.", linewidth=1.4, marker="s", markersize=3.2, label="CNN-LSTM (Tuned)")
+ax.set_xlabel("Chronological Independent Test Sample Index")
+ax.set_ylabel("Solar Irradiance (W/m²)")
+ax.set_title("Temporal Tracking of Predicted vs. Measured Solar Irradiance (Independent Test Set)")
+ax.grid(True, linestyle=":", alpha=0.6)
+ax.legend(loc="upper right", frameon=True, ncol=3)
+plt.tight_layout()
+plt.savefig("Fig3_TimeSeries_Comparison.png", dpi=300)
+plt.show()
+
+# --- FIG 4: Learning Curve & Residual Boxplot ---
+fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.6))
+
+axes[0].plot(history_cnn.history["loss"], color="#1D4E89", linewidth=1.6, label="Training MSE Loss")
+axes[0].plot(history_cnn.history["val_loss"], color="#D62828", linestyle="--", linewidth=1.6, label="Validation MSE Loss")
+axes[0].set_title("(a) CNN-LSTM Training & Validation Learning Curve")
+axes[0].set_xlabel("Training Epoch")
+axes[0].set_ylabel("Mean Squared Error (MSE)")
+axes[0].grid(True, linestyle=":", alpha=0.6)
+axes[0].legend(frameon=True)
+
+# Visualisasi boxplot
+res_long = pd.melt(
+    test_df[["Kondisi", "Res_RF", "Res_CNNLSTM"]].rename(
+        columns={"Res_RF": "Random Forest", "Res_CNNLSTM": "CNN-LSTM"}
+    ),
+    id_vars=["Kondisi"], var_name="Model", value_name="Residual (W/m²)"
+)
+res_long["Kondisi_EN"] = res_long["Kondisi"].map({"Cerah": "Clear", "Cerah Berawan": "Partly Cloudy", "Berawan": "Cloudy"})
+
+sns.boxplot(
+    data=res_long, x="Kondisi_EN", y="Residual (W/m²)", hue="Model",
+    order=["Clear", "Partly Cloudy", "Cloudy"],
+    palette={"Random Forest": "#52B788", "CNN-LSTM": "#60A5FA"},
+    ax=axes[1], width=0.55, fliersize=3
+)
+axes[1].axhline(0, color="#111827", linestyle="--", linewidth=1.1)
+axes[1].set_title("(b) Residual Error Distribution by Sky Condition")
+axes[1].set_xlabel("Sky Cover Condition")
+axes[1].set_ylabel("Prediction Residual: Observed − Predicted (W/m²)")
+axes[1].grid(True, axis="y", linestyle=":", alpha=0.6)
+axes[1].legend(frameon=True)
+
+plt.tight_layout()
+plt.savefig("Fig4_LearningCurve_Residuals.png", dpi=300)
+plt.show()
+
+# --- Taylor Diagram ---
+fig = plt.figure(figsize=(6.5, 6.4))
+ax_t = fig.add_subplot(111, polar=True)
+
+std_ref = np.std(y_test, ddof=1)
+models_taylor = [
+    ("Reference Pyranometer", y_test, "#111827", "*", 140),
+    ("Random Forest (Tuned)", pred_rf_test, "#1B4332", "o", 95),
+    ("CNN-LSTM (Tuned)", pred_cnn_test, "#1D4E89", "s", 95),
+]
+
+ax_t.set_thetamin(0)
+ax_t.set_thetamax(90)
+r_max = std_ref * 1.35
+ax_t.set_ylim(0, r_max)
+
+rs, ts = np.meshgrid(np.linspace(0, r_max, 200), np.linspace(0, np.pi/2, 200))
+crmse = np.sqrt(std_ref**2 + rs**2 - 2 * std_ref * rs * np.cos(ts))
+cs = ax_t.contour(ts, rs, crmse, levels=5, colors="#94A3B8", linestyles="--", linewidths=0.9)
+ax_t.clabel(cs, inline=True, fontsize=8, fmt="%.0f")
+
+for label_m, pred_m, col_m, mk_m, sz_m in models_taylor:
+    std_m = np.std(pred_m, ddof=1)
+    corr_m = np.corrcoef(y_test, pred_m)[0, 1]
+    theta_m = np.arccos(np.clip(corr_m, -1.0, 1.0))
+    ax_t.scatter(theta_m, std_m, c=col_m, marker=mk_m, s=sz_m, zorder=5, label=f"{label_m} (r={corr_m:.3f})")
+
+corr_ticks = [0.2, 0.4, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0]
+ax_t.set_thetagrids(np.degrees(np.arccos(corr_ticks)), labels=[str(c) for c in corr_ticks])
+ax_t.set_title("Taylor Diagram on Independent Test Set (W/m²)", pad=18)
+ax_t.set_ylabel("Standard Deviation (W/m²)", labelpad=25)
+
+# Legenda
+ax_t.legend(loc="lower center", bbox_to_anchor=(0.5, -0.25), frameon=True, ncol=1)
+
+plt.tight_layout()
+plt.savefig("Fig5_Taylor_Diagram.png", dpi=300, bbox_inches="tight")
+plt.show()
+
+# ==============================================================================
+# 10. EKSPOR SELURUH HASIL EVALUASI KE EXCEL
+# ==============================================================================
+OUTPUT_EXCEL = "Hasil_Evaluasi_Q1_RF_vs_CNNLSTM.xlsx"
+with pd.ExcelWriter(OUTPUT_EXCEL, engine="openpyxl") as writer:
+    df_eval_summary.to_excel(writer, sheet_name="Eval_Cal_Val_Test", index=False)
+    df_cloud_summary.to_excel(writer, sheet_name="Eval_Kondisi_Awan", index=False)
+    importance_df.to_excel(writer, sheet_name="Permutation_Importance", index=False)
+    pd.DataFrame([
+        {"Model": "Random Forest", **grid_rf.best_params_},
+        {"Model": "CNN-LSTM", **best_cnn_params}
+    ]).to_excel(writer, sheet_name="Best_Hyperparameters", index=False)
+    test_sorted[["Timestamp", "Kondisi", "Sudut Zenit ̸z (deg)", "Actual_Pyranometer",
+                 "Pred_RF", "Pred_CNNLSTM", "Res_RF", "Res_CNNLSTM"]].to_excel(
+        writer, sheet_name="Independent_Test_Preds", index=False
+    )
+
+print(f"\n[SELESAI] Seluruh tabel & draf grafik 300 DPI telah disimpan ke '{OUTPUT_EXCEL}' dan file PNG.")

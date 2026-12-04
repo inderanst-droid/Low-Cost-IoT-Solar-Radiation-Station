@@ -10,7 +10,5 @@ This repository contains the dataset, calibration codes, and experimental evalua
 * **Key Metrics:** Features include Cosine-Corrected Illuminance (Lux), Solar Zenith Angle, Ambient Temperature, and Spectral bands (NIR).
 
 ## 📁 Repository Structure
-* `Calibration_Solar_Station.ipynb` - Main Google Colab notebook for preprocessing, feature engineering, modeling, and visualization.
-* `Hasil_Evaluasi_Q1_RF_vs_CNNLSTM.xlsx` - Comprehensive performance sheets (Calibration, Validation, Test splits, and Sky Cover analysis).
-* `Fig1_Permutation_Importance.png` - Permutation feature selection plot.
-* `Fig2_Parity_Scatter_Plots.png` - Predicted vs Observed parity plot.
+* `Initial COde .ipynb` - Main Google Colab notebook for preprocessing, feature engineering, modeling, and visualization.
+
